@@ -1,0 +1,15 @@
+services:
+  bridge:
+    build: .
+    image: dual-chain-bridge:latest
+    container_name: dual-chain-bridge
+    ports:
+      - "8000:8000"
+    environment:
+      BRIDGE_DATA_DIR: /data
+    volumes:
+      - bridge-data:/data
+    restart: unless-stopped
+
+volumes:
+  bridge-data:
