@@ -98,3 +98,23 @@ class AttestOrderRequest(BaseModel):
     """Register an order's destination deadline before it can be attested."""
     order_id: str = Field(..., min_length=1)
     deadline_block: StrictInt = Field(..., ge=0)
+
+
+class SettlementRequest(BaseModel):
+    """Bilateral settlement: one outbound order + one return order.
+
+    Only the order numbers are supplied; amounts and payees are taken from
+    the orders as recorded on their chains, so a settlement can never move
+    anything but the originally agreed funds.
+    """
+    settlement_id: str = Field(..., min_length=1, max_length=128)
+    order_ids: list[str] = Field(..., min_length=2, max_length=2)
+
+    @field_validator("order_ids")
+    @classmethod
+    def _two_distinct_orders(cls, v: list[str]) -> list[str]:
+        if any(not s.strip() for s in v):
+            raise ValueError("order_ids must be non-empty")
+        if len(set(v)) != 2:
+            raise ValueError("order_ids must contain two distinct orders")
+        return v

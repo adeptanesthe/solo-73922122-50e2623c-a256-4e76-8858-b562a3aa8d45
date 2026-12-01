@@ -18,6 +18,18 @@ Inbox (orders first accepted by ``receive``):
 Cross-chain messages are made idempotent through a dedup_events table keyed
 by (chain_id, event_type, order_id): re-sending a receive or receipt only
 posts once, even across process restarts.
+
+Bilateral settlement (交割)
+---------------------------
+A settlement pairs one outbound order living on one chain with one return
+order living on the other chain and settles both atomically: each payee is
+credited on its chain and both outbox orders are completed together. Each
+ledger keeps its own ``settlements`` journal row (still exactly two SQLite
+files): a row's presence means this chain's leg is fully applied, because
+the leg effects and the journal row commit in one transaction. A settlement
+interrupted by a process crash therefore shows up on exactly one chain and
+is completed by startup recovery (see app/settlement.py), so after a
+restart both legs are either done or untouched by this settlement.
 """
 from __future__ import annotations
 
@@ -76,6 +88,16 @@ CREATE TABLE IF NOT EXISTS dedup_events (
     created_at TEXT NOT NULL,
     PRIMARY KEY (chain_id, event_type, order_id)
 );
+
+-- Bilateral settlement journal. One row per chain per settlement; the row
+-- commits in the same transaction as this chain's leg effects, so its
+-- presence is a durable "this leg is done" marker used by crash recovery.
+CREATE TABLE IF NOT EXISTS settlements (
+    settlement_id TEXT PRIMARY KEY,
+    request       TEXT NOT NULL,
+    receipt       TEXT NOT NULL,
+    created_at    TEXT NOT NULL
+);
 """
 
 
@@ -127,6 +149,20 @@ class Ledger:
     def close(self) -> None:
         with self._lock:
             self._conn.close()
+
+    @property
+    def lock(self) -> threading.RLock:
+        """The ledger's writer lock, exposed for the settlement coordinator.
+
+        The coordinator try-acquires both chains' locks (never holding one
+        while waiting on the other) so a settlement can validate and apply
+        atomically across the two ledgers.
+        """
+        return self._lock
+
+    def current_height(self) -> int:
+        """Current block height. Caller must hold ``self._lock``."""
+        return self._block_height()
 
     def _meta_get(self, key: str) -> str:
         row = self._conn.execute(
@@ -533,6 +569,129 @@ class Ledger:
         if int(proof["checked_at_block"]) <= int(proof["deadline_block"]):
             raise LedgerError(
                 "bad_proof", "proof issued before/at deadline block", 422
+            )
+
+    # ---------------------------------------------------- settlement legs
+    # The following helpers are used by app.settlement.SettlementCoordinator.
+    # They do NOT take self._lock themselves: the coordinator holds both
+    # chains' locks for the whole validate+apply critical section.
+    def get_outbox(self, order_id: str) -> sqlite3.Row | None:
+        return self._conn.execute(
+            "SELECT * FROM outbox WHERE order_id=?", (order_id,)
+        ).fetchone()
+
+    def has_inbox(self, order_id: str) -> bool:
+        return self._conn.execute(
+            "SELECT 1 FROM inbox WHERE order_id=?", (order_id,)
+        ).fetchone() is not None
+
+    def has_event(self, event_type: str, order_id: str) -> bool:
+        return self._conn.execute(
+            "SELECT 1 FROM dedup_events"
+            " WHERE chain_id=? AND event_type=? AND order_id=?",
+            (self.chain_id, event_type, order_id),
+        ).fetchone() is not None
+
+    def get_settlement(self, settlement_id: str) -> sqlite3.Row | None:
+        return self._conn.execute(
+            "SELECT * FROM settlements WHERE settlement_id=?", (settlement_id,)
+        ).fetchone()
+
+    def list_settlements(self) -> dict[str, sqlite3.Row]:
+        rows = self._conn.execute("SELECT * FROM settlements").fetchall()
+        return {row["settlement_id"]: row for row in rows}
+
+    def apply_settlement_leg(
+        self,
+        *,
+        settlement_id: str,
+        request_json: str,
+        receipt_json: str,
+        incoming: dict[str, Any],
+        outgoing_id: str,
+    ) -> None:
+        """Apply this chain's half of a bilateral settlement in ONE transaction.
+
+        Effects (all-or-nothing with the journal row):
+          * inbox record + credit for the incoming order, exactly as a
+            first ``receive`` would do (mint mapped token / unlock original);
+          * the outgoing order's outbox row moves to ``completed``, exactly
+            as a delivered receipt would do;
+          * dedup markers for both, so a receive/receipt/refund relayed
+            after the settlement can never move the ledger again;
+          * the settlements journal row (commit marker for crash recovery).
+
+        Caller must hold ``self._lock`` (the coordinator holds both chains'
+        locks, so block heights cannot move while this runs).
+        """
+        now = _now()
+        height = self._block_height()
+        with self._conn:
+            # --- incoming order: behave like an accepted first receive ---
+            self._conn.execute(
+                "INSERT INTO inbox(order_id, sender, receiver, src_chain, amount,"
+                " deadline_block, status, received_block, created_at)"
+                " VALUES(?,?,?,?,?,?, 'delivered', ?, ?)",
+                (
+                    incoming["order_id"], incoming["sender"], incoming["receiver"],
+                    incoming["src_chain"], incoming["amount"],
+                    incoming["deadline_block"], height, now,
+                ),
+            )
+            self._credit(incoming["receiver"], incoming["amount"])
+            self._conn.execute(
+                "INSERT OR IGNORE INTO meta(key, value) VALUES(?, ?)",
+                (f"deadline:{incoming['order_id']}", str(incoming["deadline_block"])),
+            )
+            self._conn.execute(
+                "INSERT INTO dedup_events(chain_id, event_type, order_id, payload,"
+                " created_at) VALUES(?, 'receive', ?, ?, ?)",
+                (
+                    self.chain_id, incoming["order_id"],
+                    json.dumps(
+                        {
+                            "order_id": incoming["order_id"],
+                            "sender": incoming["sender"],
+                            "receiver": incoming["receiver"],
+                            "src_chain": incoming["src_chain"],
+                            "amount": incoming["amount"],
+                            "deadline_block": incoming["deadline_block"],
+                            "status": "delivered",
+                            "via": f"settlement:{settlement_id}",
+                        },
+                        sort_keys=True,
+                    ),
+                    now,
+                ),
+            )
+            # --- outgoing order: behave like a delivered receipt ---
+            self._conn.execute(
+                "UPDATE outbox SET status='completed', updated_at=?"
+                " WHERE order_id=?",
+                (now, outgoing_id),
+            )
+            self._conn.execute(
+                "INSERT INTO dedup_events(chain_id, event_type, order_id, payload,"
+                " created_at) VALUES(?, 'receipt', ?, ?, ?)",
+                (
+                    self.chain_id, outgoing_id,
+                    json.dumps(
+                        {
+                            "order_id": outgoing_id,
+                            "dest_chain": incoming["src_chain"],
+                            "status": "delivered",
+                            "via": f"settlement:{settlement_id}",
+                        },
+                        sort_keys=True,
+                    ),
+                    now,
+                ),
+            )
+            # --- journal row: this leg is now durable ---
+            self._conn.execute(
+                "INSERT INTO settlements(settlement_id, request, receipt, created_at)"
+                " VALUES(?,?,?,?)",
+                (settlement_id, request_json, receipt_json, now),
             )
 
     # ------------------------------------------------------------- queries

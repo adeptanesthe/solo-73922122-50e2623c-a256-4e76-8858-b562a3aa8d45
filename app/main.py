@@ -12,7 +12,7 @@ import uuid
 from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 
 from .config import CHAINS, ORIGINAL_CHAIN, chain_configs
@@ -25,7 +25,9 @@ from .models import (
     ReceiveRequest,
     RefundRequest,
     SendRequest,
+    SettlementRequest,
 )
+from .settlement import SettlementCoordinator
 
 
 class BridgeState:
@@ -34,6 +36,15 @@ class BridgeState:
         self.ledgers: dict[str, Ledger] = {
             chain_id: Ledger(cfg) for chain_id, cfg in configs.items()
         }
+        self.settlements = SettlementCoordinator(self.ledgers)
+        # Finish any settlement a previous process crash left half-applied,
+        # before the service accepts new requests.
+        recovered = self.settlements.recover()
+        if recovered:
+            print(
+                f"startup recovery: completed {len(recovered)} interrupted "
+                f"settlement(s): {', '.join(recovered)}"
+            )
 
     def get(self, chain_id: str) -> Ledger:
         if chain_id not in self.ledgers:
@@ -212,3 +223,33 @@ def list_orders(chain_id: str) -> dict[str, Any]:
 @app.get("/chains/{chain_id}/orders/{order_id}")
 def get_order(chain_id: str, order_id: str) -> dict[str, Any]:
     return _state().get(chain_id).get_order(order_id)
+
+
+# ---------------------------------------------------------- settlement
+@app.post("/settlements", status_code=201)
+def create_settlement(body: SettlementRequest, response: Response) -> dict[str, Any]:
+    """Atomically settle an outbound order and a return order (交割).
+
+    Both orders must be debited and unsettled (locked), unreceived on their
+    payee chains, and within their deadline blocks. Each payee is credited
+    the order's original amount on its chain and both orders are completed
+    together. If any precondition fails the whole group is rejected and
+    nothing is written, so the other order can still be relayed normally.
+
+    Re-sending the same settlement_id with the same order pair returns the
+    stored receipt (200, ``already_settled``); a different pair is rejected
+    (409). After settlement, late receives/receipts/refunds for either
+    order can no longer move the ledger.
+    """
+    receipt, created = _state().settlements.settle(
+        body.settlement_id, body.order_ids
+    )
+    if not created:
+        response.status_code = 200
+    return {**receipt, "already_settled": not created}
+
+
+@app.get("/settlements/{settlement_id}")
+def get_settlement(settlement_id: str) -> dict[str, Any]:
+    """Fetch the stored receipt of a completed settlement."""
+    return _state().settlements.get(settlement_id)
